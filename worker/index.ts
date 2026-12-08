@@ -32,9 +32,32 @@ import { registerPurchaseSuccess } from "./purchase-success";
 
 const app = new Hono<{ Bindings: Env }>();
 
+// Procedures that spend paid upstream quota (Google Places / Foursquare /
+// HERE) on a cache miss. httpBatchLink packs several calls into one request,
+// so the per-request limiter alone let one request carry dozens of searches.
+const PAID_PROCEDURES = new Set([
+  "restaurant.search",
+  "restaurant.searchByZip",
+  "restaurant.importFromShare",
+]);
+const MAX_BATCH_PROCEDURES = 10;
+
 // Rate limit: tRPC — 60 req/min per IP
 app.use("/api/trpc/*", async (c, next) => {
   const ip = getClientIP(c);
+  const procPath = new URL(c.req.url).pathname.replace(/^\/api\/trpc\/?/, "");
+  const procs = procPath ? decodeURIComponent(procPath).split(",") : [];
+  if (procs.length > MAX_BATCH_PROCEDURES) {
+    return c.json({ error: "Too many procedures in one batch." }, 400);
+  }
+  const paid = procs.filter((p) => PAID_PROCEDURES.has(p)).length;
+  if (paid > 1) {
+    return c.json({ error: "Only one search per request." }, 400);
+  }
+  if (paid === 1) {
+    const prl = await checkRateLimit(c.env.RATE_LIMIT, `paid:${ip}`, 10, 60, c.env.RESTAURANT_BUCKET_PEPPER);
+    if (!prl.allowed) return c.json({ error: "Search rate limit exceeded. Try again in a minute." }, 429);
+  }
   const { allowed, remaining } = await checkRateLimit(c.env.RATE_LIMIT, `trpc:${ip}`, 60, 60, c.env.RESTAURANT_BUCKET_PEPPER);
   c.header("X-RateLimit-Remaining", String(remaining));
   if (!allowed) return c.json({ error: "Rate limit exceeded. Try again in a minute." }, 429);
@@ -640,7 +663,7 @@ app.post("/api/menu/discover", async (c) => {
       // Even on cache hit we ensure the menu_photos rows exist for THIS
       // restaurant (a different restaurant on the same host hasn't been
       // populated yet).
-      if (images.length) {
+      if (images.length && (await websiteMatchesRestaurant(db, restaurantId, website))) {
         await persistScrapedImages(db, restaurantId, images);
       }
       return c.json({
@@ -671,7 +694,7 @@ app.post("/api/menu/discover", async (c) => {
     console.warn("[discover] cache write failed:", err);
   }
 
-  if (result.images.length) {
+  if (result.images.length && (await websiteMatchesRestaurant(db, restaurantId, website))) {
     await persistScrapedImages(db, restaurantId, result.images);
   }
 
@@ -682,6 +705,27 @@ app.post("/api/menu/discover", async (c) => {
     images: result.images,
   });
 });
+
+// Scraped images are shown to every user who opens the restaurant, so only
+// persist them when the crawled site is the website Google gave us for that
+// restaurant. Otherwise a caller could attach any site's images to any place.
+async function websiteMatchesRestaurant(db: any, restaurantId: string, website: string): Promise<boolean> {
+  const hostOf = (u: string) => {
+    try { return new URL(u).hostname.toLowerCase().replace(/^www\./, ""); } catch { return ""; }
+  };
+  try {
+    const row = await db
+      .prepare("SELECT data FROM restaurant_cache WHERE id = ? LIMIT 1")
+      .bind(restaurantId)
+      .first();
+    if (!row) return false;
+    const stored = (JSON.parse((row as { data: string }).data) as { website?: string }).website || "";
+    const want = hostOf(stored);
+    return !!want && want === hostOf(website);
+  } catch {
+    return false;
+  }
+}
 
 async function persistScrapedImages(
   db: any,
@@ -758,115 +802,13 @@ function sniffImageType(bytes: Uint8Array): string | null {
   return null;
 }
 
-app.post("/api/menu/:restaurantId/upload", async (c) => {
-  const restaurantId = c.req.param("restaurantId");
-  const bucket = c.env.MENU_PHOTOS;
-  const db = c.env.DB;
-  if (!bucket || !db) return c.json({ error: "Storage not configured" }, 500);
+// Retired: unauthenticated and unmoderated, so anyone could publish any
+// image to any restaurant. The app uploads through /api/community/photo
+// (EXIF strip + SafeSearch + menu classifier) since before vc34.
+app.post("/api/menu/:restaurantId/upload", (c) =>
+  c.json({ error: "Gone. Use /api/community/photo." }, 410)
+);
 
-  await ensureCacheTablesIfNeeded(db);
-
-  // Validate restaurantId format (alphanumeric, hyphens, underscores only)
-  if (!/^[\w-]{1,128}$/.test(restaurantId)) {
-    return c.json({ error: "Invalid restaurant ID" }, 400);
-  }
-
-  // Enforce per-restaurant cap to stop a single restaurant's bucket
-  // from being filled indefinitely by one attacker.
-  try {
-    const countRow = await db
-      .prepare("SELECT COUNT(*) AS n FROM menu_photos WHERE restaurant_id = ?")
-      .bind(restaurantId)
-      .first<{ n: number }>();
-    const currentCount = Number(countRow?.n ?? 0);
-    if (currentCount >= MAX_PHOTOS_PER_RESTAURANT) {
-      return c.json(
-        { error: `This restaurant already has the maximum ${MAX_PHOTOS_PER_RESTAURANT} menu photos.` },
-        429
-      );
-    }
-  } catch {
-    // If the count query fails we still proceed — the per-request limit
-    // and per-IP rate limit still bound the blast radius.
-  }
-
-  try {
-    const formData = await c.req.formData();
-    const uploaded: string[] = [];
-    let fileCount = 0;
-
-    for (const [key, formValue] of (formData as any).entries()) {
-      if (typeof formValue === "string") continue;
-      // Cast to Blob — Cloudflare Workers FormData returns File (extends Blob)
-      const file = formValue as unknown as { type: string; size: number; name: string; arrayBuffer(): Promise<ArrayBuffer> };
-
-      fileCount++;
-      if (fileCount > MAX_FILES_PER_REQUEST) {
-        return c.json({ error: `Max ${MAX_FILES_PER_REQUEST} files per request` }, 400);
-      }
-
-      // Validate claimed file type — first gate
-      if (!ALLOWED_MIME_TYPES.has(file.type)) {
-        return c.json({ error: `File type '${file.type}' not allowed.` }, 400);
-      }
-
-      // Validate file size
-      if (file.size > MAX_FILE_SIZE) {
-        return c.json({ error: `File exceeds ${MAX_FILE_SIZE / 1024 / 1024}MB limit` }, 400);
-      }
-
-      // Content sniffing — don't trust the client-supplied type header.
-      const arrayBuffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(arrayBuffer);
-      const sniffedType = sniffImageType(bytes);
-      if (!sniffedType || !ALLOWED_MIME_TYPES.has(sniffedType)) {
-        return c.json(
-          { error: "File content does not match an allowed image format." },
-          400
-        );
-      }
-
-      const id = `menu_${restaurantId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const extMap: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/heic": "heic", "image/gif": "gif" };
-      const ext = extMap[sniffedType] || "jpg";
-      const r2Key = `menus/${restaurantId}/${id}.${ext}`;
-      const imageUrl = `https://foodie-finder-menus.sassyconsultingllc.com/${r2Key}`;
-
-      // Write D1 FIRST, then R2. If the D1 insert fails we don't leave
-      // an orphaned R2 object behind. If the R2 put fails after a
-      // successful D1 insert, we roll the D1 row back.
-      try {
-        await db.prepare(
-          "INSERT INTO menu_photos (id, restaurant_id, image_url, source, caption) VALUES (?, ?, ?, 'user', ?)"
-        ).bind(id, restaurantId, imageUrl, key === "caption" ? String(formValue) : null).run();
-      } catch (dbErr) {
-        return c.json({ error: "Failed to save menu photo. Please try again." }, 500);
-      }
-
-      try {
-        await bucket.put(r2Key, arrayBuffer, {
-          httpMetadata: { contentType: sniffedType },
-        });
-      } catch (putErr) {
-        // Roll back the D1 row
-        try {
-          await db.prepare("DELETE FROM menu_photos WHERE id = ?").bind(id).run();
-        } catch { /* best effort */ }
-        throw putErr;
-      }
-
-      uploaded.push(imageUrl);
-    }
-
-    if (uploaded.length === 0) {
-      return c.json({ error: "No valid image files provided" }, 400);
-    }
-
-    return c.json({ ok: true, uploaded });
-  } catch (err) {
-    return c.json({ error: String(err) }, 500);
-  }
-});
 
 // =============================================================================
 // Anonymous community photos (bucket-keyed, EXIF-stripped, SafeSearch-gated)
