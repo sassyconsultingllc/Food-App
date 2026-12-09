@@ -5,6 +5,10 @@ name = "foodie-finder-api"
 main = "worker/index.ts"
 compatibility_date = "2025-11-01"
 compatibility_flags = ["nodejs_compat"]
+# No public *.workers.dev endpoint: it bypasses zone WAF rules and, for
+# this default env, ran with the prod Google key and prod bindings.
+workers_dev = false
+preview_urls = false
 account_id = "d5ccd0d80780f2d0ab72ab12b15244e2"
 
 [observability]
@@ -127,7 +131,8 @@ VITE_APP_ID = "foodie-finder"
 # =============================================================================
 [env.preview]
 name = "foodie-finder-api-preview"
-workers_dev = true
+workers_dev = false
+preview_urls = false
 
 [[env.preview.kv_namespaces]]
 binding = "RATE_LIMIT"

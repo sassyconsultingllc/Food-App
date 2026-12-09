@@ -210,7 +210,7 @@ export const appRouter = router({
       .input(z.object({
         postalCode: postalCodeSchema,
         countryCode: countryCodeSchema,
-        radius: z.number().min(1).max(100).default(5),
+        radius: z.number().min(1).max(100).default(5).transform((r) => Math.round(r)),
         radiusUnit: z.enum(['miles', 'km']).default('miles'),
         cuisineType: z.string().optional(),
         limit: z.number().min(1).max(50).default(20),
@@ -749,7 +749,7 @@ export const appRouter = router({
       .input(z.object({
         postalCode: postalCodeSchema,
         countryCode: countryCodeSchema,
-        radius: z.number().min(1).max(100).default(10),
+        radius: z.number().min(1).max(100).default(10).transform((r) => Math.round(r)),
         radiusUnit: z.enum(['miles', 'km']).default('miles'),
       }))
       .mutation(async ({ input, ctx }) => {
@@ -821,7 +821,7 @@ export const appRouter = router({
     searchByZip: publicProcedure
       .input(z.object({
         zipCode: z.string().length(5),
-        radius: z.number().min(1).max(25).default(5),
+        radius: z.number().min(1).max(25).default(5).transform((r) => Math.round(r)),
         cuisineType: z.string().optional(),
         limit: z.number().min(1).max(50).default(20),
         forceRefresh: z.boolean().optional().default(false),
