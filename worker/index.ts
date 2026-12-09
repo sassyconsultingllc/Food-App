@@ -27,6 +27,7 @@ import type { KVNamespace } from "@cloudflare/workers-types";
 import { hashIdentifier, computeBucketId } from "./restaurant-bucket";
 import { stripImageMetadata } from "./image-metadata";
 import { checkRateLimit, getClientIP } from "./rate-limit";
+import { servePhoto } from "./photo-proxy";
 import { registerLicenseRoutes } from "./license";
 import { registerPurchaseSuccess } from "./purchase-success";
 
@@ -548,33 +549,16 @@ app.get("/api/photo", async (c) => {
     return c.json({ error: "Rate limit exceeded" }, 429);
   }
 
-  const ref = c.req.query("ref");
-  // Clamp maxwidth to prevent attackers from requesting absurdly large
-  // images that waste bandwidth and Google API cost.
-  const rawMaxwidth = parseInt(c.req.query("maxwidth") || "800", 10);
-  const maxwidth = String(Math.min(Math.max(rawMaxwidth || 800, 100), 2000));
-  if (!ref || ref.length > 2000) {
-    return c.json({ error: "Missing or invalid ref" }, 400);
-  }
-  const apiKey = (c.env as any).GOOGLE_PLACES_API_KEY as string | undefined;
-  if (!apiKey) {
-    return c.json({ error: "Photo service not configured" }, 503);
-  }
-  const url = `https://maps.googleapis.com/maps/api/place/photo?maxwidth=${encodeURIComponent(maxwidth)}&photoreference=${encodeURIComponent(ref)}&key=${apiKey}`;
-  try {
-    const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return c.json({ error: "Photo not found" }, 404);
-    // Stream the image bytes through with correct content type
-    const ct = res.headers.get("content-type") || "image/jpeg";
-    return new Response(res.body, {
-      headers: {
-        "content-type": ct,
-        "cache-control": "public, max-age=86400",
-      },
-    });
-  } catch {
-    return c.json({ error: "Photo fetch failed" }, 502);
-  }
+  const env = c.env as any;
+  const cap = parseInt(String(env.PHOTO_DAILY_CAP ?? ""), 10);
+  return servePhoto(c.req.query("ref"), c.req.query("maxwidth"), {
+    apiKey: env.GOOGLE_PLACES_API_KEY as string | undefined,
+    cache: typeof caches !== "undefined" ? (caches as any).default : undefined,
+    kv: c.env.RATE_LIMIT,
+    dailyCap: Number.isFinite(cap) ? cap : undefined,
+    origin: new URL(c.req.url).origin,
+    waitUntil: (p) => c.executionCtx.waitUntil(p),
+  });
 });
 
 // =============================================================================
