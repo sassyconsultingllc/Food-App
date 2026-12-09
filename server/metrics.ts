@@ -11,7 +11,9 @@ collectDefaultMetrics({ register: registry });
 let pushgateway: Pushgateway<any> | undefined;
 if (ENV.pushgatewayUrl) {
   try {
-    pushgateway = new Pushgateway(ENV.pushgatewayUrl);
+    // Pass our registry: without it prom-client pushes the (empty) global one.
+    // The timeout keeps a dead gateway from stalling the job that reports to it.
+    pushgateway = new Pushgateway(ENV.pushgatewayUrl, { timeout: 5000 }, registry);
     console.log('Pushgateway configured:', ENV.pushgatewayUrl);
   } catch (err) {
     console.warn('Could not configure Pushgateway:', err);
@@ -60,29 +62,9 @@ export function observeQueueLength(queueName: string, length: number) {
 async function pushMetrics(jobName: string) {
   if (!pushgateway) return;
   try {
-    // pushAdd with registry and jobName
-    // The Pushgateway API supports pushAdd(registry, jobName, cb)
-    await new Promise<void>((resolve, reject) => {
-      try {
-        // @ts-ignore – signature variations exist across versions
-        pushgateway.pushAdd(registry, jobName, (err: Error | null | undefined) => {
-          if (err) return reject(err);
-          resolve();
-        });
-      } catch (err) {
-        // fallback signature pushAdd({ jobName, groupingKey }, registry, cb)
-        try {
-          // @ts-ignore
-          pushgateway.pushAdd({ jobName }, registry, (err2: Error | null | undefined) => {
-            if (err2) return reject(err2);
-            resolve();
-          });
-        } catch (err2) {
-          console.warn('Pushgateway.pushAdd failed:', err2);
-          resolve();
-        }
-      }
-    });
+    // prom-client >= 13 is promise-based: pushAdd({ jobName }). The old
+    // callback form never resolves on 15.x, which hung every caller.
+    await pushgateway.pushAdd({ jobName });
   } catch (err) {
     console.warn('Error pushing metrics to Pushgateway:', err);
   }
