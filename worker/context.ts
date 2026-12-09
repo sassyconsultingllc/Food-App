@@ -34,6 +34,8 @@ export interface Env {
   
   // API Keys (set via wrangler secret put)
   GOOGLE_PLACES_API_KEY?: string;
+  // Max billed Places Photo fetches per UTC day (default 3000, see photo-proxy.ts).
+  PHOTO_DAILY_CAP?: string;
   FOURSQUARE_API_KEY?: string;
   HERE_API_KEY?: string;
 
